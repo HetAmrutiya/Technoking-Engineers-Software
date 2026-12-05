@@ -1,0 +1,105 @@
+rules_version = '2';
+// TECHNOKING ENGINEERS PVT. LTD. ERP — Cloud Firestore security rules.
+// Deploy these to the Technoking Engineers Firebase project only (it must be a separate project from any other company).
+// Access is role-based: each user's role (users/{uid}.role) points to roles/{role}.perms[module][view|add|edit|delete],
+// the same matrix edited in Admin → User Rights. The "admin" role always has full access.
+// User accounts, the first-run setup lock and document counters are written ONLY by the server API (Admin SDK),
+// which bypasses these rules after doing its own checks; the browser can never create users or change roles.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function userPath() { return /databases/$(database)/documents/users/$(request.auth.uid); }
+    function active() { return signedIn() && exists(userPath()) && get(userPath()).data.active != false; }
+    function role() { return get(userPath()).data.role; }
+    function isAdmin() { return active() && role() == 'admin'; }
+    function rolePath() { return /databases/$(database)/documents/roles/$(role()); }
+    function perm(key, act) {
+      return isAdmin() || (active() && exists(rolePath()) && get(rolePath()).data.perms[key][act] == true);
+    }
+    // Collections with their own rules above; the catch-all below must never grant writes on them.
+    function PROTECTED() { return ['system', 'users', 'roles', 'settings', 'meta', 'auditLogs', 'financialYears', 'invoices', 'payments', 'expenses', 'purchases', 'materialInwards', 'equipment', 'inventory', 'workOrders']; }
+    function anyPerm(key) { return perm(key, 'add') || perm(key, 'edit') || perm(key, 'delete'); }
+
+    // ---------------- Users, roles, settings, counters, audit ----------------
+    match /users/{uid} {
+      allow read: if active() || (signedIn() && request.auth.uid == uid);
+      // Created, re-roled, disabled and deleted only through /api/users. A user may only stamp their own last login.
+      allow create, delete: if false;
+      allow update: if active() && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastLogin', 'updatedAt', 'updatedBy']);
+    }
+    // First-run setup lock (companyId guards against pointing this app at another company's database).
+    match /system/{id} { allow get: if true; allow list, write: if false; }
+    match /roles/{id}    { allow read: if active(); allow write: if isAdmin(); }
+    match /settings/{id} { allow read: if active(); allow write: if perm('settings', 'edit') || isAdmin(); }
+    match /financialYears/{id} { allow read: if active(); allow write: if perm('switchYear', 'edit'); }
+    match /meta/counters { allow read: if active(); allow write: if false; }   // numbers come from /api/number
+    match /meta/{id}     { allow read: if active(); allow write: if isAdmin() && id != 'counters'; }
+    match /auditLogs/{id} {
+      allow read: if perm('auditLogs', 'view');
+      allow create: if active() && request.resource.data.user == get(userPath()).data.username;
+      allow update, delete: if false;
+    }
+
+    // ---------------- Finance (read only with permission) ----------------
+    match /invoices/{id} {
+      allow read: if perm('invoices', 'view');
+      allow create: if perm('invoices', 'add');
+      allow update: if perm('invoices', 'edit') || anyPerm('payments');   // payments update paid amount / status
+      allow delete: if perm('invoices', 'delete');
+    }
+    match /payments/{id} {
+      allow read: if perm('payments', 'view') || perm('invoices', 'view');
+      allow create: if perm('payments', 'add'); allow update: if perm('payments', 'edit'); allow delete: if perm('payments', 'delete');
+    }
+    match /expenses/{id} {
+      allow read: if perm('expenses', 'view');
+      allow create: if perm('expenses', 'add'); allow update: if perm('expenses', 'edit'); allow delete: if perm('expenses', 'delete');
+    }
+    match /purchases/{id} {
+      allow read: if perm('purchases', 'view');
+      allow create: if perm('purchases', 'add'); allow update: if perm('purchases', 'edit'); allow delete: if perm('purchases', 'delete');
+    }
+
+    // ---------------- Records updated as a side-effect of other modules ----------------
+    match /materialInwards/{id} {
+      allow read: if active();
+      allow create: if perm('materialInwards', 'add');
+      allow update: if perm('materialInwards', 'edit') || perm('inwardAuthorise', 'edit') || anyPerm('materialOutwards');   // authorise / Material DC
+      allow delete: if perm('materialInwards', 'delete');
+    }
+    match /equipment/{id} {
+      allow read: if active();
+      allow create: if perm('equipment', 'add');
+      allow update: if perm('equipment', 'edit') || anyPerm('calibrations') || anyPerm('instrumentMovements');
+      allow delete: if perm('equipment', 'delete');
+    }
+    match /inventory/{id} {
+      allow read: if active();
+      allow create: if perm('inventory', 'add');
+      allow update: if perm('inventory', 'edit') || anyPerm('purchases');
+      allow delete: if perm('inventory', 'delete');
+    }
+    match /workOrders/{id} {
+      allow read: if active();
+      allow create: if perm('workOrders', 'add');
+      allow update: if perm('workOrders', 'edit') || perm('invoices', 'add');
+      allow delete: if perm('workOrders', 'delete');
+    }
+
+    // ---------------- All other modules (masters, transactions, film, instruments, reports) ----------------
+    // Readable by every active user (dropdowns need them); writes follow the role matrix.
+    match /{col}/{id} {
+      allow read: if active() && col in [
+        'countries', 'states', 'cities', 'clients', 'suppliers', 'employees', 'operators', 'findings', 'sensitivities', 'results', 'films',
+        'filmBrands', 'procedures', 'referenceStandards', 'acceptanceStandards', 'materials', 'rtCameras', 'mptMaterials', 'mptEquipments',
+        'utEquipments', 'utProbes', 'lptMaterials', 'infoTypes', 'gstConfigs', 'banks', 'iqis', 'instrumentTypes', 'financialYears',
+        'processes', 'locations', 'inspectionAgencies', 'sampleConditions', 'scopes', 'sacCodes',
+        'worksheets', 'rtReports', 'utReports', 'mptReports', 'lptReports', 'filmDCs', 'materialOutwards',
+        'enquiries', 'jobLogs', 'attendance', 'filmInwards', 'filmIssues', 'calibrations', 'instrumentMovements', 'sources', 'inspectionReports'];
+      allow create: if !(col in PROTECTED()) && perm(col, 'add');
+      allow update: if !(col in PROTECTED()) && perm(col, 'edit');
+      allow delete: if !(col in PROTECTED()) && perm(col, 'delete');
+    }
+  }
+}
